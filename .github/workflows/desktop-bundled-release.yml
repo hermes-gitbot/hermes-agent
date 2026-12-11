@@ -107,7 +107,7 @@ on:
       jobs:
         description: 'Comma-separated job groups. Default: every group.'
         type: string
-        default: 'darwin-arm64,win32-arm64,win32-x64,win32-bundle,linux-x64,linux-arm64,termux'
+        default: 'darwin-arm64,darwin-x64,win32-arm64,win32-x64,win32-bundle,linux-x64,linux-arm64,termux'
       skip-tests:
         description: 'Stable candidates only: build and stage without native smokes or in-build test suites (the claim has no smoke lane).'
         type: boolean
@@ -202,7 +202,7 @@ on:
         description: 'Comma-separated job groups. Default: every group.'
         required: false
         type: string
-        default: 'darwin-arm64,win32-arm64,win32-x64,win32-bundle,linux-x64,linux-arm64,termux'
+        default: 'darwin-arm64,darwin-x64,win32-arm64,win32-x64,win32-bundle,linux-x64,linux-arm64,termux'
       termux_upgrade_from_tag:
         description: 'Published release tag whose R2 Termux package must upgrade to this build'
         required: false
@@ -272,6 +272,7 @@ jobs:
       archive-tag: ${{ steps.admission.outputs.archive-tag }}
       # One admission-parsed switch per job group; every job gates on its own.
       darwin-arm64: ${{ steps.admission.outputs.darwin-arm64 }}
+      darwin-x64: ${{ steps.admission.outputs.darwin-x64 }}
       win32-arm64: ${{ steps.admission.outputs.win32-arm64 }}
       win32-x64: ${{ steps.admission.outputs.win32-x64 }}
       win32-bundle: ${{ steps.admission.outputs.win32-bundle }}
@@ -1517,11 +1518,471 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+  build-darwin-x64-release:
+    name: bundled darwin-x64
+    if: >-
+      needs.validate.outputs.darwin-x64 == 'true'
+      && inputs.release-phase == 'candidate'
+      && inputs.build_commit == '' && inputs.channel == ''
+      && !startsWith(inputs.tag, 'commit.') && !startsWith(inputs.tag, 'channel.')
+    needs: [validate]
+    runs-on: ${{ matrix.target.runner }}
+    environment: release-signing
+    cache-mode: write
+    timeout-minutes: 360
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - label: darwin-x64
+            runner: blacksmith-12vcpu-macos-15
+    env: &darwin-x64-env
+      CHANNEL_BUILD: ${{ needs.validate.outputs.channel-build }}
+      HERMES_DESKTOP_VARIANT: bundled
+      HERMES_PAYLOAD_TAG: ${{ inputs.tag }}
+      RELEASE_CLAIM_TAG: ${{ inputs.claim-tag }}
+      # Archive ref for handoff stage/fetch: attempt ref for stable phases.
+      HERMES_ARCHIVE_TAG: ${{ needs.validate.outputs.archive-tag }}
+      # The commit identity: a tagless commit build's, or a commit claim's in the candidate phase
+      # (commit.<stamp>-vX.Y.Z keeps the Commit<sha7> identity; its tag still versions the packages).
+      HERMES_BUILD_COMMIT: ${{ (inputs.build_commit != '' && needs.validate.outputs.channel-build == '' && needs.validate.outputs.sha) || (inputs.release-phase == 'candidate' && startsWith(inputs.tag, 'commit.') && needs.validate.outputs.sha) || '' }}
+      HERMES_RELEASE_COMMIT: ${{ inputs.release-phase != '' && needs.validate.outputs.sha || '' }}
+      HERMES_PAYLOAD_VERSION: ${{ needs.validate.outputs.payload-version }}
+      HERMES_CORE_VERSION: ${{ needs.validate.outputs.core-version }}
+      LEGACY_COMMIT_BUILD: ${{ needs.validate.outputs.legacy-commit-build }}
+      CLOUDFLARE_R2_BUCKET: ${{ vars.CLOUDFLARE_R2_BUCKET }}
+      CLOUDFLARE_R2_PUBLIC_URL: ${{ needs.validate.outputs.public-root }}
+    steps:
+      - name: Disable Spotlight indexing for DMG staging
+        # Spotlight indexes the freshly-mounted dmg staging image past
+        # hdiutil's detach retries (per-VM, not a cross-job race).
+        shell: bash
+        run: |
+          sudo mdutil -a -i off || true
+
+      # Check out the SHA the validate job admitted — never the tag ref,
+      # which a force-push can move between jobs. This is the privileged
+      # (release-signing) build; it must run the reviewed bytes.
+      - uses: useblacksmith/checkout@25227e61ff9dafe400e22fa487b673eac4e4409a  # v1
+        with:
+          ref: ${{ needs.validate.outputs.sha }}
+          # Only the admitted commit is checked out; required release tag refs are
+          # shallow-fetched explicitly below without moving HEAD.
+          fetch-depth: 1
+          filter: blob:none
+          fetch-tags: false
+          persist-credentials: false
+
+      - name: Fetch admitted release tag ref
+        if: >-
+          inputs.build_commit == ''
+          && needs.validate.outputs.channel-build == ''
+          && (inputs.claim-tag != '' || (inputs.tag != '' && inputs.release-phase == ''))
+        shell: bash
+        env:
+          RELEASE_CLAIM_TAG: ${{ inputs.claim-tag }}
+          RELEASE_CLAIM_OBJECT: ${{ inputs.claim-object }}
+          RELEASE_TAG: ${{ inputs.tag }}
+          RELEASE_PHASE: ${{ inputs.release-phase }}
+          ADMITTED_SHA: ${{ needs.validate.outputs.sha }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          auth=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\r\n')
+          fetch_tag() {
+            git -c "http.${GITHUB_SERVER_URL}/.extraheader=AUTHORIZATION: basic ${auth}" \
+              fetch --no-tags --depth=1 --filter=blob:none -- origin "+refs/tags/$1:refs/tags/$1"
+          }
+          if [ -n "$RELEASE_CLAIM_TAG" ]; then
+            fetch_tag "$RELEASE_CLAIM_TAG"
+            test "$(git rev-parse "refs/tags/${RELEASE_CLAIM_TAG}")" = "$RELEASE_CLAIM_OBJECT"
+          fi
+          if [ -n "$RELEASE_TAG" ] && [ -z "$RELEASE_PHASE" ] && [ "$RELEASE_TAG" != "$RELEASE_CLAIM_TAG" ]; then
+            fetch_tag "$RELEASE_TAG"
+          fi
+          test "$(git rev-parse HEAD)" = "$ADMITTED_SHA"
+
+      - name: Check out trusted channel controller
+        # Release candidates take the notarization preflight from here too: the
+        # admitted release commit can predate scripts/ci/check_macos_notary_auth.py.
+        if: >-
+          needs.validate.outputs.channel-build != ''
+          || (inputs.release-phase == 'candidate' && inputs.build_commit == '' && inputs.channel == '')
+        uses: useblacksmith/checkout@25227e61ff9dafe400e22fa487b673eac4e4409a  # v1
+        with:
+          ref: ${{ github.sha }}
+          path: .build/channel-controller
+          persist-credentials: false
+
+      - name: Retrieve pinned channel request
+        if: needs.validate.outputs.channel-build != ''
+        shell: bash
+        working-directory: .build/channel-controller
+        env:
+          CHANNEL_BUILD: ${{ needs.validate.outputs.channel-build }}
+          CHANNEL_REQUEST_SHA256: ${{ needs.validate.outputs.channel-request-sha256 }}
+        run: python -m scripts.releases.channel_publish request --out "$RUNNER_TEMP/channel-request.json"
+
+      - name: Restore desktop dependency inputs
+        id: build-cache
+        uses: ./.github/actions/desktop-build-cache
+        with:
+          phase: restore
+          source: ${{ github.workspace }}
+          work: ${{ runner.temp }}/desktop-job
+          cache: ${{ github.workspace }}/.cache/desktop-inputs
+          producer: desktop
+
+      - name: Prepare the complete desktop build
+        id: prepare
+        shell: bash
+        env:
+          HERMES_BUNDLE_ENV_JSON: ${{ inputs.bundle_env }}
+        run: |
+          args=(--tag "$HERMES_PAYLOAD_TAG")
+          if [ -n "$HERMES_BUILD_COMMIT" ] && [ -z "$HERMES_PAYLOAD_TAG" ]; then args=(--commit "$HERMES_BUILD_COMMIT"); fi
+          if [ -n "$HERMES_RELEASE_COMMIT" ]; then args+=(--release-commit "$HERMES_RELEASE_COMMIT"); fi
+          if [ "${LEGACY_COMMIT_BUILD:-false}" = true ]; then
+            unset HERMES_PAYLOAD_TAG
+            export HERMES_PAYLOAD_VERSION="$HERMES_CORE_VERSION"
+            args=(--commit "$HERMES_BUILD_COMMIT")
+          fi
+          if [ -n "${CHANNEL_BUILD:-}" ]; then args=(--channel-request "$RUNNER_TEMP/channel-request.json"); fi
+          python3 scripts/bundles/desktop.py "${args[@]}" --variant bundled --prepare-only \
+            --work "$RUNNER_TEMP/desktop-job" --cache "$GITHUB_WORKSPACE/.cache/desktop-inputs"
+          python3 -m scripts.ci.desktop_commands "$RUNNER_TEMP/desktop-job/prepared.json"
+
+      - name: Save dependency inputs before building
+        if: ${{ !cancelled() && steps.prepare.outcome == 'success' && inputs.build_commit == '' && inputs.channel == '' && !startsWith(inputs.tag, 'commit.') && !startsWith(inputs.tag, 'channel.') }}
+        uses: ./.github/actions/desktop-build-cache
+        with:
+          phase: save
+          source: ${{ github.workspace }}
+          work: ${{ runner.temp }}/desktop-job
+          cache: ${{ github.workspace }}/.cache/desktop-inputs
+          producer: desktop
+          key: ${{ steps.build-cache.outputs.cache-key }}
+
+      # Commit artifacts are downloadable too. Require signing for them,
+      # candidates, and published tags before building any payload.
+      - name: Require signing credentials when publishing
+        if: inputs.upload_release == true || inputs.release-phase == 'candidate' || inputs.build_commit != '' || inputs.channel != ''
+        shell: bash
+        env:
+          CSC_LINK: ${{ secrets.CSC_LINK }}
+          CSC_KEY_PASSWORD: ${{ secrets.CSC_KEY_PASSWORD }}
+          APPLE_API_KEY_P8: ${{ secrets.APPLE_API_KEY_P8 }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+        run: |
+          missing=()
+          [ -z "$CSC_LINK" ] && missing+=(CSC_LINK)
+          [ -z "$CSC_KEY_PASSWORD" ] && missing+=(CSC_KEY_PASSWORD)
+          [ -z "$APPLE_API_KEY_P8" ] && missing+=(APPLE_API_KEY_P8)
+          [ -z "$APPLE_API_KEY_ID" ] && missing+=(APPLE_API_KEY_ID)
+          [ -z "$APPLE_API_ISSUER" ] && missing+=(APPLE_API_ISSUER)
+          [ -z "$CLOUDFLARE_R2_PUBLIC_URL" ] && missing+=(CLOUDFLARE_R2_PUBLIC_URL)
+          [ -z "$CLOUDFLARE_R2_BUCKET" ] && missing+=(CLOUDFLARE_R2_BUCKET)
+          if [ ${#missing[@]} -gt 0 ]; then
+            echo "::error::required signing/notarization credentials are missing from release-signing: ${missing[*]}"
+            exit 1
+          fi
+
+      - name: Write App Store Connect key for notarytool
+        # notarytool takes a FILE PATH for --key; raw .p8 content in argv
+        # dies with `Invalid option: ***`. The build step must NOT re-declare
+        # APPLE_API_KEY in its env: step env shadows GITHUB_ENV.
+        if: inputs.upload_release == true || inputs.release-phase == 'candidate' || inputs.build_commit != '' || inputs.channel != ''
+        shell: bash
+        env:
+          APPLE_API_KEY_P8: ${{ secrets.APPLE_API_KEY_P8 }}
+        run: |
+          printf '%s\n' "$APPLE_API_KEY_P8" > "$RUNNER_TEMP/apple-api-key.p8"
+          echo "APPLE_API_KEY=$RUNNER_TEMP/apple-api-key.p8" >> "$GITHUB_ENV"
+
+      - name: Verify App Store Connect credentials for notarytool
+        # Fail in seconds instead of after building and signing (~10 min) when
+        # the App Store Connect API key in release-signing is revoked,
+        # malformed, or missing a legal agreement (HTTP 401/403). Transient
+        # Apple 5xx / network blips warn and continue so Build and package
+        # keeps its retry path. Must NOT re-declare APPLE_API_KEY in step env.
+        if: inputs.upload_release == true || inputs.release-phase == 'candidate' || inputs.build_commit != '' || inputs.channel != ''
+        shell: bash
+        env:
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+        run: |
+          if [ -f .build/channel-controller/scripts/ci/check_macos_notary_auth.py ]; then
+            python .build/channel-controller/scripts/ci/check_macos_notary_auth.py
+          elif [ -f scripts/ci/check_macos_notary_auth.py ]; then
+            python -m scripts.ci.check_macos_notary_auth
+          elif [ -n "$HERMES_BUILD_COMMIT" ]; then
+            echo "::warning::scripts/ci/check_macos_notary_auth.py not present in commit $HERMES_BUILD_COMMIT; skipping notarization credential preflight"
+          else
+            echo "::error::scripts/ci/check_macos_notary_auth.py is missing from the release checkout"
+            exit 1
+          fi
+
+      - name: Select Xcode 26 for the macOS 26 layered icon
+        # electron-builder compiles apps/desktop/assets/icon.icon to Assets.car
+        # with actool, which only Xcode >= 26 ships; the runner image keeps an
+        # older Xcode selected. Without this the config silently packages the
+        # .icns alone (apps/desktop/scripts/mac-icon.cjs), so assert it here.
+        shell: bash
+        run: |
+          xcode="$(ls -d /Applications/Xcode_26*.app 2>/dev/null | sort -V | tail -1)"
+          if [ -z "$xcode" ]; then
+            echo "::error::no Xcode 26 on this runner; the macOS 26 layered icon cannot be compiled"
+            exit 1
+          fi
+          echo "DEVELOPER_DIR=$xcode/Contents/Developer" >> "$GITHUB_ENV"
+          export DEVELOPER_DIR="$xcode/Contents/Developer"
+          version="$(actool --version | python3 -c 'import plistlib, sys; print(plistlib.loads(sys.stdin.buffer.read())["com.apple.actool.version"]["short-bundle-version"])')"
+          echo "actool $version from $xcode"
+          case "$version" in
+            2[6-9].*|[3-9][0-9].*) ;;
+
+            *) echo "::error::actool $version cannot compile .icon packages (need >= 26)"; exit 1 ;;
+          esac
+
+      # Developer ID signatures of loose payload binaries, keyed by their unsigned
+      # bytes (apps/desktop/scripts/mac-sign-cache.mjs); every restored file is
+      # re-verified with codesign before use. Commit builds read it with a read-only
+      # cache token and cannot save it.
+      # Saved under a hash of its own contents, so restore takes the newest by prefix.
+      - name: Restore verified macOS payload signatures
+        id: mac-signatures
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ github.workspace }}/.cache/mac-payload-signatures
+          key: mac-signatures-v1-${{ matrix.target.label }}
+          restore-keys: mac-signatures-v1-${{ matrix.target.label }}-
+
+      - name: Disable QUIC (UDP 443) for the rest of the job
+        # stapler fetches the notarization ticket from api.apple-cloudkit.com over
+        # HTTP/3, and on GitHub's macOS runners those QUIC connections drop: the
+        # staple, and `stapler validate` in the verify step, exit 68 with
+        # NSURLErrorDomain -1005 (actions/runner-images#14924). This rejects outbound
+        # UDP 443 for every process for the rest of the job, so stapler, notarytool and
+        # the build's own downloads and uploads all fall back to TCP. The rule loads into
+        # a com.apple sub-anchor, which the runner's default ruleset already evaluates,
+        # so that ruleset stays as it is.
+        shell: bash
+        run: |
+          echo 'block return out quick proto udp to any port 443' | sudo pfctl -a com.apple/hermes-no-quic -f -
+          sudo pfctl -E
+          sudo pfctl -a com.apple/hermes-no-quic -sr
+
+      # Holds the production R2 writer: trusted release builds only, like the save.
+      - name: Restore verified macOS payload signatures from R2
+        if: ${{ inputs.build_commit == '' && inputs.channel == '' && !startsWith(inputs.tag, 'commit.') && !startsWith(inputs.tag, 'channel.') && inputs.disposable_run == '' && inputs.disposable_channel == '' && vars.CLOUDFLARE_R2_BUCKET != '' }}
+        shell: bash
+        env:
+          CLOUDFLARE_R2_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_R2_ACCOUNT_ID }}
+          CLOUDFLARE_R2_ACCESS_KEY_ID: ${{ secrets.CLOUDFLARE_R2_ACCESS_KEY_ID }}
+          CLOUDFLARE_R2_SECRET_ACCESS_KEY: ${{ secrets.CLOUDFLARE_R2_SECRET_ACCESS_KEY }}
+          CLOUDFLARE_R2_BUCKET: ${{ vars.CLOUDFLARE_R2_BUCKET }}
+        run: |
+          # A release can build a commit cut before this helper existed.
+          if [ ! -f scripts/releases/signature_cache.py ]; then
+            echo "::notice::the admitted commit predates the R2 signature cache; skipping"
+            exit 0
+          fi
+          python -m scripts.releases.signature_cache restore \
+            --target "${{ matrix.target.label }}" \
+            --dir "$GITHUB_WORKSPACE/.cache/mac-payload-signatures" \
+            --best-effort
+
+      - name: Build and package
+        shell: bash
+        timeout-minutes: 330
+        env:
+          HERMES_BUNDLE_ENV_JSON: ${{ inputs.bundle_env }}
+          HERMES_MAC_SIGNATURE_CACHE: ${{ github.workspace }}/.cache/mac-payload-signatures
+          PYTHONUTF8: '1'
+          # electron-osx-sign*/electron-notarize* keep the sign+notarize
+          # phase visible: without them NOTHING logs between "signing
+          # file=..." and a queue-wait timeout, so a slow notary queue is
+          # indistinguishable from a hang.
+          DEBUG: 'electron-osx-sign*,electron-notarize*'
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+          CSC_LINK: ${{ secrets.CSC_LINK }}
+          CSC_KEY_PASSWORD: ${{ secrets.CSC_KEY_PASSWORD }}
+        run: |
+          # Sign + notarize of a bundled-payload app runs long (Apple scans
+          # every Mach-O) — raise the fd limit and let DEBUG show progress.
+          ulimit -n 16384 2>/dev/null || true
+          echo "file descriptor limit: soft=$(ulimit -Sn) hard=$(ulimit -Hn)"
+          if [ "${LEGACY_COMMIT_BUILD:-false}" = true ]; then
+            unset HERMES_PAYLOAD_TAG
+            export HERMES_PAYLOAD_VERSION="$HERMES_CORE_VERSION"
+          fi
+          python scripts/bundles/desktop.py --prepared "$RUNNER_TEMP/desktop-job/prepared.json" --variant bundled
+
+      - name: Audit bundle architecture
+        shell: bash
+        run: |
+          MATRIX_LABEL="${{ matrix.target.label }}"
+          node apps/desktop/scripts/audit-bundle-arch.mjs \
+            --arch="${MATRIX_LABEL##*-}" --root=apps/desktop/release
+
+      - name: Verify the build is signed and notarized
+        # The backstop against a silent unsigned publish: assess the packed
+        # app against the real Gatekeeper policy (requires a Developer ID
+        # signature AND a stapled notarization ticket to pass offline).
+        if: inputs.upload_release == true || inputs.release-phase == 'candidate' || inputs.build_commit != '' || inputs.channel != ''
+        shell: bash
+        run: |
+          shopt -s nullglob
+          apps=(apps/desktop/release/mac*/*.app)
+          if [ ${#apps[@]} -eq 0 ]; then
+            echo "::error::no packed .app found under apps/desktop/release to verify"
+            exit 1
+          fi
+          for app in "${apps[@]}"; do
+            codesign --verify --strict --verbose=2 "$app"
+            xcrun stapler validate "$app"
+            spctl -a -vv -t exec "$app"
+            echo "signed + notarized: $app"
+          done
+
+      # Only signatures from a build Apple notarized are kept for the next run,
+      # and only when this build signed something the restored entry lacked.
+      - name: Save verified macOS payload signatures
+        if: ${{ success() && inputs.build_commit == '' && inputs.channel == '' && !startsWith(inputs.tag, 'commit.') && !startsWith(inputs.tag, 'channel.') && (inputs.upload_release == true || inputs.release-phase == 'candidate') && hashFiles('.cache/mac-payload-signatures/**') != '' && steps.mac-signatures.outputs.cache-matched-key != format('mac-signatures-v1-{0}-{1}', matrix.target.label, hashFiles('.cache/mac-payload-signatures/**')) }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ github.workspace }}/.cache/mac-payload-signatures
+          key: mac-signatures-v1-${{ matrix.target.label }}-${{ hashFiles('.cache/mac-payload-signatures/**') }}
+
+      - name: Save verified macOS payload signatures to R2
+        if: ${{ success() && inputs.build_commit == '' && inputs.channel == '' && !startsWith(inputs.tag, 'commit.') && !startsWith(inputs.tag, 'channel.') && (inputs.upload_release == true || inputs.release-phase == 'candidate') && inputs.disposable_run == '' && inputs.disposable_channel == '' && vars.CLOUDFLARE_R2_BUCKET != '' }}
+        shell: bash
+        env:
+          CLOUDFLARE_R2_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_R2_ACCOUNT_ID }}
+          CLOUDFLARE_R2_ACCESS_KEY_ID: ${{ secrets.CLOUDFLARE_R2_ACCESS_KEY_ID }}
+          CLOUDFLARE_R2_SECRET_ACCESS_KEY: ${{ secrets.CLOUDFLARE_R2_SECRET_ACCESS_KEY }}
+          CLOUDFLARE_R2_BUCKET: ${{ vars.CLOUDFLARE_R2_BUCKET }}
+        run: |
+          # A release can build a commit cut before this helper existed.
+          if [ ! -f scripts/releases/signature_cache.py ]; then
+            echo "::notice::the admitted commit predates the R2 signature cache; skipping"
+            exit 0
+          fi
+          python -m scripts.releases.signature_cache save \
+            --target "${{ matrix.target.label }}" \
+            --dir "$GITHUB_WORKSPACE/.cache/mac-payload-signatures" \
+            --best-effort
+
+      - name: Rename the feed yml per arch
+        # A commit build has no feed (product identity channel null), so there is no yml to rename.
+        if: (inputs.upload_release == true || inputs.release-phase == 'candidate') && !startsWith(inputs.tag, 'commit.')
+        # electron-builder writes the channel feed yml (stable-mac.yml /
+        # canary-mac.yml); prefix the arch, the name finalize expects when it
+        # writes <channel>-mac.yml after the native leg passes. The
+        # channel token is preserved verbatim in the staged name
+        # (arm64-stable-mac.yml / arm64-canary-mac.yml).
+        shell: bash
+        run: |
+          shopt -s nullglob
+          MATRIX_LABEL="${{ matrix.target.label }}"
+          arch="${MATRIX_LABEL##*-}"
+          channel="${{ needs.validate.outputs.channel }}"
+          f="apps/desktop/release/${channel}-mac.yml"
+          test -s "$f"
+          mv "$f" "apps/desktop/release/${arch}-${channel}-mac.yml"
+
+      - name: Record and stage channel macos packages
+        if: needs.validate.outputs.channel-build != ''
+        shell: bash
+        working-directory: .build/channel-controller
+        env:
+          TARGET: ${{ matrix.target.label }}
+          RELEASE_COMMIT: ${{ needs.validate.outputs.sha }}
+          CLOUDFLARE_R2_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_R2_ACCOUNT_ID }}
+          CLOUDFLARE_R2_ACCESS_KEY_ID: ${{ secrets.CLOUDFLARE_R2_ACCESS_KEY_ID }}
+          CLOUDFLARE_R2_SECRET_ACCESS_KEY: ${{ secrets.CLOUDFLARE_R2_SECRET_ACCESS_KEY }}
+        run: |
+          root="$GITHUB_WORKSPACE/apps/desktop/release"
+          python -m scripts.ci.python_packages ruamel.yaml==0.18.17 -- \
+            -m scripts.bundles.release_artifacts record --platform macos --arch "${TARGET##*-}" \
+            --root "$root" --commit "$RELEASE_COMMIT" --channel-request "$RUNNER_TEMP/channel-request.json" \
+            --out "$root/metadata-macos-${TARGET##*-}.json"
+          python -m scripts.releases.handoff stage --channel-request "$RUNNER_TEMP/channel-request.json" \
+            --name "$TARGET" --root "$root" --include '*.dmg' --include '*.zip' --include '*.blockmap' --include 'metadata-*.json'
+
+      - name: Stage macOS packages and feed inputs to R2
+        # Channel dispatches stage through the pinned request step above; commit
+        # claims stage on a fresh controller-only runner.
+        if: needs.validate.outputs.channel-build == '' && !(inputs.release-phase == 'candidate' && startsWith(inputs.tag, 'commit.')) && (inputs.upload_release == true || inputs.release-phase == 'candidate' || inputs.build_commit != '')
+        shell: bash
+        env:
+          CLOUDFLARE_R2_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_R2_ACCOUNT_ID }}
+          CLOUDFLARE_R2_ACCESS_KEY_ID: ${{ secrets.CLOUDFLARE_R2_ACCESS_KEY_ID }}
+          CLOUDFLARE_R2_SECRET_ACCESS_KEY: ${{ secrets.CLOUDFLARE_R2_SECRET_ACCESS_KEY }}
+          TARGET: ${{ matrix.target.label }}
+          RELEASE_PHASE: ${{ inputs.release-phase }}
+          RELEASE_COMMIT: ${{ needs.validate.outputs.sha }}
+        # The feed input stays in the tag archive until the leg and its smoke pass.
+        run: |
+          root="$GITHUB_WORKSPACE/apps/desktop/release"
+          args=(--include '*.dmg' --include '*.zip' --include '*.blockmap' --include '*-mac.yml')
+          if [ "$RELEASE_PHASE" = candidate ] || { [ "$HERMES_DESKTOP_VARIANT" = bundled ] && [[ "$HERMES_PAYLOAD_TAG" == canary.* ]]; }; then
+            python -m scripts.ci.python_packages ruamel.yaml==0.18.17 -- \
+              -m scripts.bundles.release_artifacts record --platform macos --arch "${TARGET##*-}" \
+              --root "$root" --tag "$HERMES_PAYLOAD_TAG" --commit "$RELEASE_COMMIT" \
+              --out "$root/metadata-macos-${TARGET##*-}.json"
+            args+=(--include 'metadata-*.json')
+          fi
+          if [ -n "$HERMES_BUILD_COMMIT" ] && [ -z "$HERMES_PAYLOAD_TAG" ]; then
+            # Commit-only mode: binaries only — no feed yml exists without a tag.
+            python -m scripts.releases.handoff stage --commit-build "$HERMES_BUILD_COMMIT" \
+              --commit "$RELEASE_COMMIT" \
+              --name "$TARGET" --root "$root" \
+              --include '*.dmg' --include '*.zip' --include '*.blockmap'
+          else
+            python -m scripts.releases.handoff stage --tag "${HERMES_ARCHIVE_TAG:-$HERMES_PAYLOAD_TAG}" --commit "$RELEASE_COMMIT" \
+              --name "$TARGET" --root "$root" "${args[@]}"
+          fi
+
+      - name: Upload commit claim artifacts for staging
+        id: commit_artifact
+        if: inputs.release-phase == 'candidate' && startsWith(inputs.tag, 'commit.')
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: commit-claim-${{ matrix.target.label }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            apps/desktop/release/*.dmg
+            apps/desktop/release/*.zip
+            apps/desktop/release/*.blockmap
+          if-no-files-found: error
+          retention-days: 7
+
   build-darwin-arm64-commit:
     name: bundled darwin-arm64 (commit)
     if: >-
       !cancelled() && needs.validate.result == 'success'
       && needs.validate.outputs.darwin-arm64 == 'true'
+      && (inputs.release-phase == '' || inputs.release-phase == 'candidate')
+      && (inputs.build_commit != '' || inputs.channel != '' || startsWith(inputs.tag, 'commit.') || startsWith(inputs.tag, 'channel.'))
+    needs: [validate]
+    runs-on: ${{ matrix.target.runner }}
+    environment: release-signing
+    cache-mode: read
+    permissions:
+      contents: read
+    timeout-minutes: 360
+    outputs:
+      commit-artifact-id: ${{ steps.commit_artifact.outputs.artifact-id }}
+    strategy: *darwin-strategy
+    env: *darwin-env
+    steps: *darwin-steps
+
+  build-darwin-x64-commit:
+    name: bundled darwin-x64 (commit)
+    if: >-
+      !cancelled() && needs.validate.result == 'success'
+      && needs.validate.outputs.darwin-x64 == 'true'
       && (inputs.release-phase == '' || inputs.release-phase == 'candidate')
       && (inputs.build_commit != '' || inputs.channel != '' || startsWith(inputs.tag, 'commit.') || startsWith(inputs.tag, 'channel.'))
     needs: [validate]
@@ -1571,6 +2032,22 @@ jobs:
       SELECTED_BUILD_SUCCEEDED: >-
         ${{ (inputs.build_commit == '' && inputs.channel == '' && !startsWith(inputs.tag, 'commit.') && !startsWith(inputs.tag, 'channel.') && needs.build-darwin-arm64-release.result == 'success' && needs.build-darwin-arm64-commit.result == 'skipped' && needs.stage-commit-darwin-arm64.result == 'skipped')
           || ((inputs.build_commit != '' || inputs.channel != '' || startsWith(inputs.tag, 'commit.') || startsWith(inputs.tag, 'channel.')) && needs.build-darwin-arm64-release.result == 'skipped' && needs.build-darwin-arm64-commit.result == 'success' && needs.stage-commit-darwin-arm64.result == ((inputs.release-phase == 'candidate' && startsWith(inputs.tag, 'commit.')) && 'success' || 'skipped')) }}
+    steps: *native-build-result-steps
+
+  build-darwin-x64:
+    name: bundled darwin-x64 result
+    if: >-
+      always() && needs.validate.outputs.darwin-x64 == 'true'
+      && (inputs.release-phase == '' || inputs.release-phase == 'candidate')
+      && needs.validate.result == 'success'
+    needs: [validate, build-darwin-x64-release, build-darwin-x64-commit, stage-commit-darwin-arm64]
+    runs-on: blacksmith-4vcpu-ubuntu-2404
+    permissions: {}
+    timeout-minutes: 5
+    env:
+      SELECTED_BUILD_SUCCEEDED: >-
+        ${{ (inputs.build_commit == '' && inputs.channel == '' && !startsWith(inputs.tag, 'commit.') && !startsWith(inputs.tag, 'channel.') && needs.build-darwin-x64-release.result == 'success' && needs.build-darwin-x64-commit.result == 'skipped' && needs.stage-commit-darwin-arm64.result == 'skipped')
+          || ((inputs.build_commit != '' || inputs.channel != '' || startsWith(inputs.tag, 'commit.') || startsWith(inputs.tag, 'channel.')) && needs.build-darwin-x64-release.result == 'skipped' && needs.build-darwin-x64-commit.result == 'success' && needs.stage-commit-darwin-arm64.result == ((inputs.release-phase == 'candidate' && startsWith(inputs.tag, 'commit.')) && 'success' || 'skipped')) }}
     steps: *native-build-result-steps
 
   # ── Linux builders (diagnostic) ────────────────────────────────────────────
@@ -1627,6 +2104,48 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
 
+  stage-receipt-darwin-x64:
+    name: Stage the darwin-x64 stable receipt
+    # The receipt is staged at the end of the build join and before the smoke:
+    # the install arm may start against bytes whose smoke has not run yet
+    # (decision 11); acceptance still blocks publication.
+    needs: [validate, build-darwin-x64]
+    if: >-
+      !cancelled() && inputs.release-phase == 'candidate'
+      && needs.validate.result == 'success' && needs.validate.outputs.sha != ''
+      && needs.validate.outputs.darwin-x64 == 'true'
+      && needs.build-darwin-x64.result == 'success'
+    runs-on: blacksmith-4vcpu-ubuntu-2404
+    environment: release-signing
+    cache-mode: read
+    timeout-minutes: 15
+    outputs:
+      receipt-url: ${{ steps.receipt.outputs.receipt-url }}
+      receipt-sha256: ${{ steps.receipt.outputs.receipt-sha256 }}
+    env:
+      RELEASE_TAG: ${{ inputs.tag }}
+      CLOUDFLARE_R2_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_R2_ACCOUNT_ID }}
+      CLOUDFLARE_R2_ACCESS_KEY_ID: ${{ secrets.CLOUDFLARE_R2_ACCESS_KEY_ID }}
+      CLOUDFLARE_R2_SECRET_ACCESS_KEY: ${{ secrets.CLOUDFLARE_R2_SECRET_ACCESS_KEY }}
+      CLOUDFLARE_R2_BUCKET: ${{ vars.CLOUDFLARE_R2_BUCKET }}
+      CLOUDFLARE_R2_PUBLIC_URL: ${{ needs.validate.outputs.public-root }}
+    steps:
+      - uses: useblacksmith/checkout@25227e61ff9dafe400e22fa487b673eac4e4409a  # v1
+        with:
+          ref: ${{ startsWith(inputs.tag, 'commit.') && github.sha || needs.validate.outputs.sha }}
+          # Claim custody is re-checked in place: full history and the tags.
+          fetch-depth: 0
+          filter: blob:none
+          fetch-tags: true
+      - uses: ./.github/actions/setup-pm
+        with:
+          cache-python: false
+          save-tools-cache: false
+      - id: receipt
+        run: python -m scripts.releases.stable stage-receipt --receipt darwin-x64
+        env:
+          GH_TOKEN: ${{ github.token }}
+
   smoke-darwin-arm64:
     name: Smoke macOS arm64 dmg/zip
     needs: [validate, build-darwin-arm64, stage-receipt-darwin-arm64]
@@ -1647,6 +2166,40 @@ jobs:
     with:
       platform: darwin
       arch: arm64
+      format: ${{ matrix.format }}
+      sha: ${{ needs.validate.outputs.sha }}
+      tag: ${{ inputs.tag }}
+      # The archive ref the handoff was staged under (attempt ref for stable).
+      archive-tag: ${{ needs.validate.outputs.archive-tag }}
+      commit-build: ${{ inputs.build_commit != '' && needs.validate.outputs.channel-build == '' }}
+      legacy-commit-build: ${{ needs.validate.outputs.legacy-commit-build == 'true' }}
+      channel-build: ${{ needs.validate.outputs.channel-build }}
+      channel-request-sha256: ${{ needs.validate.outputs.channel-request-sha256 }}
+      controller-sha: ${{ github.sha }}
+      public-base: ${{ needs.validate.outputs.public-base }}
+      public-root: ${{ needs.validate.outputs.public-root }}
+      disposable-run: ${{ needs.validate.outputs.disposable-run }}
+
+  smoke-darwin-x64:
+    name: Smoke macOS x64 dmg/zip
+    needs: [validate, build-darwin-x64, stage-receipt-darwin-x64]
+    if: >-
+      !cancelled() && needs.validate.result == 'success' && needs.validate.outputs.sha != ''
+      && needs.build-darwin-x64.result == 'success' && needs.validate.outputs.darwin-x64 == 'true'
+      && (inputs.release-phase != 'candidate' || needs.stage-receipt-darwin-x64.result == 'success')
+      && (inputs.release-phase == '' || inputs.release-phase == 'candidate')
+      && (inputs.upload_release == true || inputs.release-phase == 'candidate' || inputs.build_commit != '' || inputs.channel != '')
+      && inputs.skip-tests != true && inputs.skip-smoke != true
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        format: [dmg, zip]
+    uses: ./.github/workflows/desktop-bundle-smoke.yml
+    with:
+      platform: darwin
+      arch: x64
       format: ${{ matrix.format }}
       sha: ${{ needs.validate.outputs.sha }}
       tag: ${{ inputs.tag }}
@@ -1948,22 +2501,27 @@ jobs:
       [
         validate,
         build-darwin-arm64,
+        build-darwin-x64,
         build-win32-arm64,
         build-win32-x64,
         assemble-win32-bundle,
         smoke-darwin-arm64,
+        smoke-darwin-x64,
         smoke-win32-arm64,
         smoke-win32-x64
       ]
     if: >-
       !cancelled() && needs.validate.outputs.channel-build != '' && needs.validate.result == 'success'
       && needs.validate.outputs.darwin-arm64 == 'true'
+      && needs.validate.outputs.darwin-x64 == 'true'
       && needs.validate.outputs.win32-arm64 == 'true' && needs.validate.outputs.win32-x64 == 'true'
       && needs.validate.outputs.win32-bundle == 'true'
       && needs.build-darwin-arm64.result == 'success'
+      && needs.build-darwin-x64.result == 'success'
       && needs.build-win32-arm64.result == 'success' && needs.build-win32-x64.result == 'success'
       && needs.assemble-win32-bundle.result == 'success'
       && needs.smoke-darwin-arm64.result == 'success'
+      && needs.smoke-darwin-x64.result == 'success'
       && needs.smoke-win32-arm64.result == 'success' && needs.smoke-win32-x64.result == 'success'
     runs-on: blacksmith-4vcpu-ubuntu-2404
     environment: release-signing
@@ -2308,8 +2866,10 @@ jobs:
         build-win32-x64,
         build-win32-arm64,
         build-darwin-arm64,
+        build-darwin-x64,
         assemble-win32-bundle,
         smoke-darwin-arm64,
+        smoke-darwin-x64,
         smoke-win32-arm64,
         smoke-win32-x64,
         termux-deb
@@ -2368,10 +2928,12 @@ jobs:
       [
         validate,
         build-darwin-arm64,
+        build-darwin-x64,
         build-win32-arm64,
         build-win32-x64,
         assemble-win32-bundle,
         smoke-darwin-arm64,
+        smoke-darwin-x64,
         smoke-win32-arm64,
         smoke-win32-x64,
         termux-deb

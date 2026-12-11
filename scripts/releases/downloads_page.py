@@ -16,6 +16,7 @@ _ASSET_RE = re.compile(
 )
 _VALID_ASSETS = frozenset({
     ("mac", "arm64", "dmg"),
+    ("mac", "x64", "dmg"),
     ("win", "x64", "msixbundle"),
     ("win", "arm64", "msixbundle"),
     ("win", "x64", "msix"),
@@ -27,6 +28,7 @@ _VALID_ASSETS = frozenset({
 _OS_LABEL = {"mac": "macOS", "win": "Windows", "linux": "Linux (AppImage)"}
 _ARCH_LABEL = {
     ("mac", "arm64"): "Apple Silicon (M-series)",
+    ("mac", "x64"): "Intel (x86_64)",
     ("win", "x64"): "x86 (64-bit)",
     ("win", "arm64"): "ARM (arm64 / aarch64)",
     ("linux", "x64"): "x86 (64-bit)",

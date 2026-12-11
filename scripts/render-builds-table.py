@@ -130,6 +130,10 @@ _COMMIT_EXPECTED = [
      r"^HermesBundled-[^-]+-mac-arm64\.dmg$"),
     ("macOS Apple Silicon (ZIP)", "darwin-arm64",
      r"^HermesBundled-[^-]+-mac-arm64\.zip$"),
+    ("macOS Intel x86_64 (DMG)", "darwin-x64",
+     r"^HermesBundled-[^-]+-mac-x64\.dmg$"),
+    ("macOS Intel x86_64 (ZIP)", "darwin-x64",
+     r"^HermesBundled-[^-]+-mac-x64\.zip$"),
     ("Termux aarch64 (.deb)", "termux", r"^.*\.deb$"),
 ]
 
@@ -140,7 +144,7 @@ _COMMIT_DISABLED = ["Linux x64 (AppImage)", "Linux ARM64 (AppImage)"]
 COMMIT_RECEIPT_NAMES = sorted({leg for _label, leg, _pattern in _COMMIT_EXPECTED})
 _COMMIT_JOBS = {
     "win32-x64": "build-win32-x64", "win32-arm64": "build-win32-arm64",
-    "darwin-arm64": "build-darwin-arm64",
+    "darwin-arm64": "build-darwin-arm64", "darwin-x64": "build-darwin-x64",
     "windows-universal": "assemble-win32-bundle", "termux": "termux-deb",
 }
 

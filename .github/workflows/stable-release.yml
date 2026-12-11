@@ -228,6 +228,32 @@ jobs:
       skip-smoke: true
       skip-archive-inputs: true
 
+  candidates-darwin-x64:
+    name: Build signed release candidates (darwin-x64)
+    needs: [admit, archive-inputs]
+    # Starts with the gates; the acceptance join is what requires CI.
+    if: >-
+      !cancelled() && needs.admit.result == 'success'
+      && needs.archive-inputs.result == 'success'
+      && fromJSON(needs.admit.outputs.jobs)['candidates-darwin-x64']
+    permissions:
+      contents: write
+      actions: read
+      packages: write
+      id-token: write
+    uses: ./.github/workflows/desktop-bundled-release.yml
+    secrets: inherit
+    with:
+      tag: ${{ needs.admit.outputs.tag }}
+      claim-tag: ${{ needs.admit.outputs.claim-tag }}
+      claim-object: ${{ needs.admit.outputs.claim-object }}
+      bundle_env: ${{ needs.admit.outputs.bundle-env }}
+      release-phase: candidate
+      jobs: darwin-x64
+      skip-tests: ${{ !fromJSON(needs.admit.outputs.lanes).smoke }}
+      skip-smoke: true
+      skip-archive-inputs: true
+
   candidates-win32-arm64:
     name: Build signed release candidates (win32-arm64)
     needs: [admit, archive-inputs]
@@ -367,6 +393,38 @@ jobs:
       public-root: ${{ needs.candidates-darwin-arm64.outputs.public-root }}
       disposable-run: ''
 
+  smoke-darwin-x64:
+    name: Smoke macOS x64 dmg/zip
+    needs: [admit, candidates-darwin-x64]
+    # Runs in parallel with transitions-darwin-x64 / macos-packaged-x64;
+    # candidate-manifest and acceptance still require it to pass.
+    if: >-
+      !cancelled() && needs.admit.result == 'success'
+      && fromJSON(needs.admit.outputs.jobs)['smoke-darwin-x64']
+      && needs.candidates-darwin-x64.result == 'success'
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        format: [dmg, zip]
+    uses: ./.github/workflows/desktop-bundle-smoke.yml
+    with:
+      platform: darwin
+      arch: x64
+      format: ${{ matrix.format }}
+      sha: ${{ needs.admit.outputs.commit }}
+      tag: ${{ needs.admit.outputs.tag }}
+      archive-tag: ${{ needs.admit.outputs.claim-tag }}
+      commit-build: false
+      legacy-commit-build: ${{ needs.candidates-darwin-x64.outputs.legacy-commit-build == 'true' }}
+      channel-build: ''
+      channel-request-sha256: ''
+      controller-sha: ${{ github.sha }}
+      public-base: ${{ needs.candidates-darwin-x64.outputs.public-base }}
+      public-root: ${{ needs.candidates-darwin-x64.outputs.public-root }}
+      disposable-run: ''
+
   smoke-win32-x64:
     name: Smoke Windows x64 MSIX
     needs: [admit, candidates-win32-x64]
@@ -504,6 +562,42 @@ jobs:
           CLOUDFLARE_R2_BUCKET: ${{ vars.CLOUDFLARE_R2_BUCKET }}
           CLOUDFLARE_R2_PUBLIC_URL: ${{ vars.CLOUDFLARE_R2_PUBLIC_URL }}
 
+  transitions-darwin-x64:
+    name: Pin actual OLD and NEW signed packages (darwin-x64)
+    needs: [admit, candidates-darwin-x64]
+    if: fromJSON(needs.admit.outputs.jobs)['transitions-darwin-x64']
+    runs-on: blacksmith-2vcpu-ubuntu-2404
+    environment: release-signing
+    outputs:
+      windows: ${{ steps.plan.outputs.windows }}
+      macos: ${{ steps.plan.outputs.macos }}
+      baseline: ${{ steps.plan.outputs.baseline }}
+    steps:
+      - uses: useblacksmith/checkout@25227e61ff9dafe400e22fa487b673eac4e4409a  # v1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          filter: blob:none
+      - uses: ./.github/actions/setup-pm
+        with:
+          cache-python: false
+      - id: plan
+        run: python -m scripts.releases.stable transitions
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RECEIPT: darwin-x64
+          RECEIPT_URL: ${{ needs.candidates-darwin-x64.outputs.darwin-x64-receipt-url }}
+          RECEIPT_SHA256: ${{ needs.candidates-darwin-x64.outputs.darwin-x64-receipt-sha256 }}
+          RELEASE_TAG: ${{ needs.admit.outputs.tag }}
+          RELEASE_CLAIM_TAG: ${{ needs.admit.outputs.claim-tag }}
+          RELEASE_CLAIM_OBJECT: ${{ needs.admit.outputs.claim-object }}
+          BASELINE_MANIFEST_URL: ${{ inputs.baseline-manifest }}
+          CLOUDFLARE_R2_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_R2_ACCOUNT_ID }}
+          CLOUDFLARE_R2_ACCESS_KEY_ID: ${{ secrets.CLOUDFLARE_R2_ACCESS_KEY_ID }}
+          CLOUDFLARE_R2_SECRET_ACCESS_KEY: ${{ secrets.CLOUDFLARE_R2_SECRET_ACCESS_KEY }}
+          CLOUDFLARE_R2_BUCKET: ${{ vars.CLOUDFLARE_R2_BUCKET }}
+          CLOUDFLARE_R2_PUBLIC_URL: ${{ vars.CLOUDFLARE_R2_PUBLIC_URL }}
+
   transitions-win32:
     name: Pin actual OLD and NEW signed packages (win32)
     needs: [admit, candidates-win32-bundle]
@@ -545,9 +639,9 @@ jobs:
     # Runs after every candidate build and native smoke (decision 23): a failed
     # smoke fails this job's RELEASE_NEEDS check and stages no manifest.
     if: always() && fromJSON(needs.admit.outputs.jobs)['candidate-manifest']
-    needs: [admit, candidates-darwin-arm64, candidates-win32-arm64,
+    needs: [admit, candidates-darwin-arm64, candidates-darwin-x64, candidates-win32-arm64,
             candidates-win32-x64, candidates-win32-bundle, candidates-termux,
-            smoke-darwin-arm64, smoke-win32-arm64, smoke-win32-x64]
+            smoke-darwin-arm64, smoke-darwin-x64, smoke-win32-arm64, smoke-win32-x64]
     runs-on: blacksmith-4vcpu-ubuntu-2404
     environment: release-signing
     timeout-minutes: 90
@@ -617,6 +711,25 @@ jobs:
       bundle-manifest-sha256: ${{ matrix.manifest_sha256 }}
       bundle-arch: ${{ matrix.arch }}
 
+  macos-packaged-x64:
+    name: macOS x64 signed-package acceptance
+    needs: [admit, transitions-darwin-x64]
+    # Without a published stable baseline there is no OLD package to upgrade from.
+    if: fromJSON(needs.admit.outputs.jobs)['macos-packaged-x64'] && needs.transitions-darwin-x64.outputs.baseline != 'none'
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.transitions-darwin-x64.outputs.macos) }}
+    uses: ./.github/workflows/install-e2e-macos-bundled.yml
+    with:
+      commit: ${{ needs.admit.outputs.commit }}
+      install-method: packaged-app
+      update-method: open-app-update
+      install-ref: ${{ matrix.old }}
+      leg-id: stable-${{ matrix.id }}
+      bundle-manifest-url: ${{ matrix.manifest }}
+      bundle-manifest-sha256: ${{ matrix.manifest_sha256 }}
+      bundle-arch: ${{ matrix.arch }}
+
   bootstrap-version:
     name: Bootstrap installer release identity
     needs: admit
@@ -675,7 +788,7 @@ jobs:
           cache-python: false
       # A stable claim's gate also reads the waivers recorded on the claim for this run
       # (`release.py waive`, scripts/releases/waiver.py): a waived red test job reads as passed.
-      - run: python -m scripts.ci.python_packages ruamel.yaml==0.18.17 -- -m scripts.releases.stable gate admit ci docker nix pm-bundle termux-checks windows-live install-e2e candidates-darwin-arm64 candidates-win32-arm64 candidates-win32-x64 candidates-win32-bundle candidates-termux smoke-darwin-arm64 smoke-win32-arm64 smoke-win32-x64 candidate-manifest transitions-darwin-arm64 transitions-win32 windows-packaged macos-packaged-arm64 bootstrap-version
+      - run: python -m scripts.ci.python_packages ruamel.yaml==0.18.17 -- -m scripts.releases.stable gate admit ci docker nix pm-bundle termux-checks windows-live install-e2e candidates-darwin-arm64 candidates-darwin-x64 candidates-win32-arm64 candidates-win32-x64 candidates-win32-bundle candidates-termux smoke-darwin-arm64 smoke-darwin-x64 smoke-win32-arm64 smoke-win32-x64 candidate-manifest transitions-darwin-arm64 transitions-darwin-x64 transitions-win32 windows-packaged macos-packaged-arm64 macos-packaged-x64 bootstrap-version
         env:
           RELEASE_NEEDS: ${{ toJSON(needs) }}
           LANES: ${{ needs.admit.outputs.lanes }}

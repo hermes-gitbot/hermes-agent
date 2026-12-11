@@ -29,6 +29,7 @@ LANES = (
     Lane("windows", True, "signed Windows x64 + arm64 MSIX and the universal bundle (the update channel's package)"),
     Lane("windows-store", True, "unsigned Microsoft Store bundle, submitted to Partner Center (needs no signing)"),
     Lane("macos-arm64", True, "macOS Apple Silicon DMG + ZIP"),
+    Lane("macos-x64", True, "macOS Intel (x86_64) DMG + ZIP"),
     Lane("termux", False, "Termux (Android aarch64) APT package"),
     Lane("linux", False, "diagnostic Linux x64 + arm64 AppImage builds (non-gating)"),
     Lane("ci", True, "the full CI pipeline"),
@@ -60,17 +61,17 @@ CANARY = frozenset(NAMES) - {"upgrade", "termux", "windows-store"}
 # assume trusted branch commits, and a commit build publishes to no channel, feed, GitHub release,
 # Docker tag or Store: its packages and builds page live only in its claim archive. COMMIT is the base a commit claim starts from (Termux stays opt-in via --with
 # termux, like DEFAULT); --only/--with/--without narrow or widen it within COMMIT_ALLOWED.
-COMMIT_ALLOWED = frozenset({"windows", "macos-arm64", "termux", "smoke"})
+COMMIT_ALLOWED = frozenset({"windows", "macos-arm64", "macos-x64", "termux", "smoke"})
 COMMIT_REFUSED = frozenset(NAMES) - COMMIT_ALLOWED
 COMMIT = DEFAULT - COMMIT_REFUSED
 
-DESKTOP = ("windows", "macos-arm64")
+DESKTOP = ("windows", "macos-arm64", "macos-x64")
 WINDOWS = ("windows", "windows-store")
 BUNDLES = (*DESKTOP, "windows-store", "termux")
 # The protected desktop channel, the update feeds and the Termux index move only for a release that
 # built every desktop package the channel serves. A partial set still stages, verifies and (for
 # Windows) submits its packages, but leaves the channels on the previous release.
-CHANNEL_DESKTOP = ("windows", "macos-arm64")
+CHANNEL_DESKTOP = ("windows", "macos-arm64", "macos-x64")
 DERIVED = ("bundles", "desktop-channel", "windows-build", "archive-inputs")
 
 # Each stable-release.yml job and the lanes that must all be on for it to run. A job named here
@@ -91,6 +92,7 @@ JOB_LANES: dict[str, frozenset[str]] = {name: frozenset(needs) for name, needs i
     "bootstrap-version": ("bootstrap-version",),
     "archive-inputs": ("archive-inputs",),
     "candidates-darwin-arm64": ("macos-arm64",),
+    "candidates-darwin-x64": ("macos-x64",),
     "candidates-win32-arm64": ("windows-build",),
     "candidates-win32-x64": ("windows-build",),
     "candidates-win32-bundle": ("windows-build",),
@@ -98,6 +100,7 @@ JOB_LANES: dict[str, frozenset[str]] = {name: frozenset(needs) for name, needs i
     "candidates-linux-x64": ("linux",),
     "candidates-linux-arm64": ("linux",),
     "smoke-darwin-arm64": ("macos-arm64", "smoke"),
+    "smoke-darwin-x64": ("macos-x64", "smoke"),
     "smoke-win32-arm64": ("windows", "smoke"),
     "smoke-win32-x64": ("windows", "smoke"),
     "candidate-manifest": ("bundles",),
@@ -107,6 +110,7 @@ JOB_LANES: dict[str, frozenset[str]] = {name: frozenset(needs) for name, needs i
     # A commit build publishes only its claim archive's builds page, listing the bundles it built.
     "publish-commit": ("bundles",),
     "transitions-darwin-arm64": ("macos-arm64", "upgrade"),
+    "transitions-darwin-x64": ("macos-x64", "upgrade"),
     "transitions-win32": ("windows", "upgrade"),
     "macos-packaged-arm64": ("macos-arm64", "upgrade"),
     "windows-packaged": ("windows", "upgrade"),
@@ -141,14 +145,15 @@ POLICY_REFUSED = {"stable": frozenset(), "canary": frozenset({"upgrade"}), "comm
 
 # Candidate handoff group and manifest target, each with the lane that builds it.
 HANDOFF_LANE = {"win32-x64": "windows-build", "win32-arm64": "windows-build", "windows-universal": "windows-build",
-                "darwin-arm64": "macos-arm64", "termux": "termux"}
+                "darwin-arm64": "macos-arm64", "darwin-x64": "macos-x64", "termux": "termux"}
 TARGET_LANE = {"windows/x64": "windows", "windows/arm64": "windows", "macos/arm64": "macos-arm64",
-               "termux/aarch64": "termux"}
+               "macos/x64": "macos-x64", "termux/aarch64": "termux"}
 LEFT_OUT = {
     "docker": "the Docker image keeps its previous stable tag",
     "windows": "no signed Windows packages: the Windows update channel stays on its previous release",
     "windows-store": "no Microsoft Store submission",
     "macos-arm64": "no macOS Apple Silicon package",
+    "macos-x64": "no macOS Intel (x86_64) package",
     "termux": "the Termux APT channel stays on its previous release",
 }
 
